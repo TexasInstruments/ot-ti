@@ -55,6 +55,7 @@
 #if !defined(DeviceFamily_CC23X0R5)
 #include <ti/drivers/SHA2.h>
 #include <ti/drivers/ECDSA.h>
+#include <ti/drivers/cryptoutils/hsm/HSMXXF3.h>
 #endif
 #if !defined(DeviceFamily_CC23X0R5) && !defined(DeviceFamily_CC27XXX10) && !defined(DeviceFamily_CC27XXX20)
 #include <ti/drivers/ECDH.h>
@@ -112,6 +113,7 @@ int main(void)
     SHA2_init();
 #endif
     AESECB_init();
+    HSMXXF3_init();
 #if !defined(DeviceFamily_CC23X0R5) && !defined(DeviceFamily_CC27XXX10) && !defined(DeviceFamily_CC27XXX20)
     ECDH_init();
     ECJPAKE_init();

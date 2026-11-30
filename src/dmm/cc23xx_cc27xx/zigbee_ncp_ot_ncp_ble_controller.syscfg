@@ -156,7 +156,8 @@ if(deviceId.match(/CC(23.*)/))
 else if (deviceId.match(/cc2755p10/i))
 {
     NVS1.internalFlash.regionBase = 0xE3000;
-    NVS1.internalFlash.regionSize = 0x4000;
+    /* NVOCMP uses NVOCMP_NVPAGES (3) pages of 2 KB, so 6 KB is enough. */
+    NVS1.internalFlash.regionSize = 0x1800;
 }
 else if (deviceId.match(/cc2755p20/i))
 {

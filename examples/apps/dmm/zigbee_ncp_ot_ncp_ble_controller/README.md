@@ -34,6 +34,9 @@ on the host splits that connection into one virtual serial port per stack.
 │  └───────────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
 ```
+## Limitations
+
+> **Note:** Zigbee Green Power (ZGP) is not supported in this example.
 
 ## Requirements
 
@@ -41,6 +44,7 @@ on the host splits that connection into one virtual serial port per stack.
 
 - One of these LaunchPads, with a USB cable:
   - [LP-EM-CC2755P20](https://www.ti.com/tool/LP-EM-CC2755P20)
+  - [LP-EM-CC2755P10](https://www.ti.com/tool/LP-EM-CC2755P10)
 - A second Thread device to form a Thread network, for example a CC27XX LaunchPad running
   the `cli-ftd` example
 - A second Zigbee device to form a Zigbee network

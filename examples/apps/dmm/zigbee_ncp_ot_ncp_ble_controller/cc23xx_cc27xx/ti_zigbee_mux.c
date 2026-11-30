@@ -41,11 +41,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <ti/drivers/dpl/SemaphoreP.h>
+
 #include "ti/dmm/combined_serial/embedded/mux_task_app.h"
 #include "ti/dmm/combined_serial/mux_common.h"
 
 #define ZB_TRACE_FILE_ID 30004
 #include "zb_common.h"
+
+/* Posted by the MAC on radio events, pended on by zb_osif_sleep(). */
+extern SemaphoreP_Handle wakeSem;
 
 static volatile bool          sPortOpen;
 static volatile zb_callback_t sByteReceivedCb;
@@ -60,6 +65,13 @@ static void zigbeeMuxRxNotify(const uint8_t *aBuf, uint16_t aLen)
         for (uint16_t i = 0U; i < aLen; i++)
         {
             callback(aBuf[i]);
+        }
+
+        /* ZBOSS sleeps in zb_osif_sleep() when idle and the UART does not wake it, so a frame from
+         * the host has to, otherwise the command waits for the sleep timeout or the next radio event. */
+        if (wakeSem != NULL)
+        {
+            SemaphoreP_post(wakeSem);
         }
     }
 }

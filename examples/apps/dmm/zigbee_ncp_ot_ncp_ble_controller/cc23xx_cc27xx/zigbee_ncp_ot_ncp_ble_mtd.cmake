@@ -6,8 +6,9 @@ add_executable(ot-zigbee-ncp-ble-controller-mtd ${COMMON_SOURCES})
 
 target_include_directories(ot-zigbee-ncp-ble-controller-mtd PUBLIC ${COMMON_INCLUDES})
 
-target_compile_definitions(ot-zigbee-ncp-ble-controller-mtd PRIVATE ZB_TI_F3_ZBOSS)
-set_source_files_properties(ti_zigbee_mux.c PROPERTIES COMPILE_DEFINITIONS ZB_NCP_SOC_VENDOR)
+# ZB_NCP_SOC_VENDOR selects the NCP configuration (NCP_MODE, no buttons, sleep) and has to be
+# the same for every Zigbee source as it was for the prebuilt zb_r23_ncp_soc library.
+target_compile_definitions(ot-zigbee-ncp-ble-controller-mtd PRIVATE ZB_TI_F3_ZBOSS ZB_NCP_SOC_VENDOR)
 
 # zigbeeConfig is defined in the platform library, which is searched before the Zigbee libraries
 # that reference it.

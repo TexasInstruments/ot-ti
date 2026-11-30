@@ -60,7 +60,7 @@
 #else
 /* Stack sizes, all in words */
 #define configMINIMAL_STACK_SIZE ((unsigned short)(512))
-#define configIDLE_TASK_STACK_DEPTH ((unsigned short)(512))
+#define configIDLE_TASK_STACK_DEPTH ((unsigned short)(256))
 #define configPOSIX_STACK_SIZE ((unsigned short)(configMINIMAL_STACK_SIZE * 2))
 #endif
 /* Device specific options options */
@@ -91,7 +91,7 @@
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION 0
 
 #elif defined(DeviceFamily_CC27XXX10) || defined(DeviceFamily_CC27XXX20)
-#define configTOTAL_HEAP_SIZE ((size_t)(0x9000))
+#define configTOTAL_HEAP_SIZE ((size_t)(0x8000))
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION 0
 /* TrustZone/PSA settings */
 /* We do not set ENABLE_TRUSTZONE, as this is only for Secure Side function call support */
@@ -120,7 +120,7 @@
 #define INCLUDE_xTimerPendFunctionCall 1
 #define configTIMER_TASK_PRIORITY (5)
 #define configTIMER_QUEUE_LENGTH (20)
-#define configTIMER_TASK_STACK_DEPTH ((unsigned short)(configMINIMAL_STACK_SIZE * 2))
+#define configTIMER_TASK_STACK_DEPTH ((unsigned short)(256))
 /*
  * The ISR stack will be initialized in the startup_<device>_<compiler>.c file
  * to 0xa5a5a5a5. The stack peak can then be displayed in Runtime Object View.

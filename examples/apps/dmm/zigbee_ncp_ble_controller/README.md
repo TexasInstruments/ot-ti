@@ -32,6 +32,9 @@ script on the host splits that connection into one virtual serial port per stack
 │  └───────────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
 ```
+## Limitations
+
+> **Note:** Zigbee Green Power (ZGP) is not supported in this example.
 
 ## Requirements
 
