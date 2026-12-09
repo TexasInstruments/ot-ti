@@ -138,11 +138,9 @@ static uint32_t sCslSampleTime;
 #define RX_BACKOFF_MIN_EXPONENT         (1U)    /* 2^1  = 2 ms                    */
 #define RX_BACKOFF_MAX_EXPONENT         (10U)   /* 2^10 = 1024 ms                 */
 #define RX_BACKOFF_JITTER_DIVISOR       (4U)    /* Jitter: up to +25% of base     */
-#define RX_BACKOFF_RESET_SUCCESS_COUNT  (10U)   /* Clean RX restarts before reset */
 #define RX_BACKOFF_US_PER_MS            (1000UL)
 
 static uint32_t sRxBackoffExponent     = RX_BACKOFF_MIN_EXPONENT;
-static uint32_t sRxBackoffSuccessCount = 0U;
 
 /* Structures start */
 struct rfPktAdditionalInfo
@@ -645,8 +643,6 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
         /* Rx handling */
         if (((RCL_CmdIeeeRxTx *)cmd)->rxAction != NULL)
         {
-            bool resetRxTracking = false;
-
             if (lrfEvents.txAck)
             {
                 Log_printf(LogModule_Thread, Log_INFO, "Packet Rx, Ack Tx Success");
@@ -676,6 +672,16 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
                 evts |= RF_EVENT_RX_DONE;
             }
 
+            if (rclEvents.cmdStarted)
+            {
+#ifdef USE_DMM
+                /* Thread RX won arbitration and is now running: clear escalation */
+                dmmSetActivityTrackingRx(true);
+                ((RCL_CmdIeeeRxTx *)cmd)->common.runtime.activityInfo = dmmGetActivityPriorityRx();
+#endif
+                platformRadioRxRunningSuccessfully();
+            }
+
             /* Combined Rx/Tx command was stopped */
             if (rclEvents.lastCmdDone || (RCL_CommandStatus_isAnyStop(((RCL_CmdIeeeRxTx *)cmd)->common.status)) ||
                 (((RCL_CmdIeeeRxTx *)cmd)->common.status == RCL_CommandStatus_Error_RxFifo))
@@ -693,11 +699,16 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
 
                 if (((RCL_CmdIeeeRxTx *)cmd)->common.status == RCL_CommandStatus_HardStopScheduling)
                 {
+#ifdef USE_DMM
+                    dmmSetActivityTrackingRx(false);
+#endif
                     startTimerForRxBackoff();
                 }
                 else
                 {
-                    resetRxTracking = true;
+#ifdef USE_DMM
+                    dmmSetActivityTrackingRx(true);
+#endif
                     evts |= RF_EVENT_RX_CMD_STOP;
                 }
             }
@@ -707,12 +718,6 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
                 rclRxActive = false;
                 evts |= RF_EVENT_RX_CMD_STOP;
             }
-
-#ifdef USE_DMM
-                dmmSetActivityTrackingRx(resetRxTracking);
-#else
-                (void)resetRxTracking;
-#endif
         }
     }
     /* tell radio processing loop what happened */
@@ -2958,8 +2963,6 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
         {
             Log_printf(LogModule_Thread, Log_INFO, "RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
 
-            platformRadioRxRunningSuccessfully();
-
             processRxQueue(aInstance, arg);
         }
 
@@ -3095,16 +3098,10 @@ void startTimerForRxBackoff(void)
 
 /**
  * @brief Report a successful RX (re)start; resets the backoff after
- *        RX_BACKOFF_RESET_SUCCESS_COUNT consecutive successes.
+ *        success.
  */
 void platformRadioRxRunningSuccessfully(void)
 {
-    sRxBackoffSuccessCount++;
-
-    if (sRxBackoffSuccessCount >= RX_BACKOFF_RESET_SUCCESS_COUNT)
-    {
-        sRxBackoffExponent     = RX_BACKOFF_MIN_EXPONENT;
-        sRxBackoffSuccessCount = 0U;
-        Log_printf(LogModule_Thread, Log_INFO, "RX backoff reset to minimum");
-    }
+    sRxBackoffExponent     = RX_BACKOFF_MIN_EXPONENT;
+    Log_printf(LogModule_Thread, Log_INFO, "RX backoff reset to minimum");
 }
