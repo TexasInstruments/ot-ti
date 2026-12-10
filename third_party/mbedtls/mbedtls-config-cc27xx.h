@@ -50,7 +50,13 @@
 //#define MBEDTLS_ECJPAKE_ALT
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 #define MBEDTLS_AES_ALT
-#define MBEDTLS_SHA256_ALT
+/* MBEDTLS_SHA256_ALT is OFF (software SHA-256) because of a TI SDK driver bug: in SHA2XXF3HSM.c,
+ * SHA2XXF3HSM_addData() does not update SHA2_data / SHA2_dataBytesRemaining when the block buffer is empty and the
+ * new data is longer than 64 bytes. The leftover-byte values from the previous hash's last SHA2_addData() call are
+ * then reused for the next hash. Result: wrong DTLS handshake hash on the server after HelloVerifyRequest + session
+ * reset, so the Joiner's Finished is rejected (decrypt_error, GRL 8.1.1 etc.).
+ * Re-enable once the TI driver is fixed or sha256_alt.c works around it. */
+//#define MBEDTLS_SHA256_ALT
 
 #define MBEDTLS_PLATFORM_SNPRINTF_MACRO snprintf
 

@@ -47,7 +47,12 @@
 #include "ti/dmm/combined_serial/embedded/mux_task_app.h"
 #include "ti/dmm/combined_serial/mux_common.h"
 #endif
+
 #if (OPENTHREAD_CONFIG_LOG_OUTPUT == OPENTHREAD_CONFIG_LOG_OUTPUT_DEBUG_UART)
+#define TIOP_UART_NEEDS_DEBUG_UART 1
+#endif
+
+#ifdef TIOP_UART_NEEDS_DEBUG_UART
 #include <openthread/platform/debug_uart.h>
 #include <stdio.h>
 #endif
@@ -73,7 +78,7 @@ static uint8_t PlatformUart_receiveBuffer[PLATFORM_UART_RECV_BUF_LEN];
 
 static UART2_Handle PlatformUart_uartHandle;
 
-#if (OPENTHREAD_CONFIG_LOG_OUTPUT == OPENTHREAD_CONFIG_LOG_OUTPUT_DEBUG_UART)
+#ifdef TIOP_UART_NEEDS_DEBUG_UART
 static UART2_Handle PlatformDebugUart_uartHandle;
 static char sDebugUartBuffer[500];
 void uartDebugWriteCallback(UART2_Handle aHandle, void *aBuf, size_t aLen, void *userArg, int_fast16_t status);
@@ -164,7 +169,7 @@ otError otPlatUartEnable(void)
     params.writeCallback = uartWriteCallback;
 #endif
 
-#if (OPENTHREAD_CONFIG_LOG_OUTPUT == OPENTHREAD_CONFIG_LOG_OUTPUT_DEBUG_UART)
+#ifdef TIOP_UART_NEEDS_DEBUG_UART
     UART2_Params debugParams;
 
     UART2_Params_init(&debugParams);
@@ -288,13 +293,25 @@ void platformUartMuxDeliver(const uint8_t *buf, uint16_t len)
 
 otError otPlatUartFlush(void)
 {
-    return OT_ERROR_NOT_IMPLEMENTED;
+#if TI_PLAT_UART_BLOCKING
+    /* UART2_write() in blocking mode does not return until all bytes are
+     * physically written, so the data is already flushed by this point. */
+    return OT_ERROR_NONE;
+#else
+    SemaphoreP_pend(PlatformUart_writeSemHandle, UINT32_MAX);
+    return OT_ERROR_NONE;
+#endif
 }
 
 #if (OPENTHREAD_CONFIG_LOG_OUTPUT == OPENTHREAD_CONFIG_LOG_OUTPUT_DEBUG_UART)
 otError otSysDebugUart_write_bytes(const uint8_t *aBuf, uint16_t aBufLength)
 {
-    /* Unsupported */
+    int ret = UART2_write(PlatformDebugUart_uartHandle, (void *)aBuf, aBufLength, NULL);
+    if (ret == aBufLength)
+    {
+        return OT_ERROR_NONE;
+    }
+    return OT_ERROR_FAILED;
 }
 
 void otPlatDebugUart_putchar_raw(int c)

@@ -121,9 +121,10 @@ void platformAlarmMicroInit(void)
 
 uint64_t otPlatTimeGet(void)
 {
-    uint32_t ticks = ClockP_getSystemTicks();
+    uint64_t ticks        = ClockP_getSystemTicks64();
+    uint32_t tickPeriodUs = ClockP_getSystemTickPeriod();
 
-    return (ticksToMicro(ticks));
+    return (ticks * tickPeriodUs);
 }
 
 /**

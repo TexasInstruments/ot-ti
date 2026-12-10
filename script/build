@@ -110,7 +110,7 @@ build()
         IAR_ARMCOMPILER=${IAR_ARMCOMPILER} \
         TICLANG_ARMCOMPILER=${TICLANG_ARMCOMPILER} \
         GENERATOR=Ninja
-    ${CMAKE} -GNinja -DOT_COMPILE_WARNING_AS_ERROR=ON "$@" "${OT_SRCDIR}" -B ${builddir}
+    ${CMAKE} -GNinja -DOT_COMPILE_WARNING_AS_ERROR=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "$@" "${OT_SRCDIR}" -B ${builddir}
 
     if [[ -n ${OT_CMAKE_NINJA_TARGET[*]} ]]; then
 	    ${CMAKE} --build ${builddir} "${OT_CMAKE_NINJA_TARGET[@]}"
@@ -126,6 +126,11 @@ build()
     fi
 
     cd "${OT_SRCDIR}"
+
+    # Generate compile_commands.json for VS Code clangd IntelliSense
+    if [[ -f "${builddir}/compile_commands.json" ]]; then
+        ln -sf "${builddir}/compile_commands.json" compile_commands.json
+    fi
 }
 
 main()

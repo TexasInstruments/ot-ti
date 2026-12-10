@@ -40,15 +40,16 @@
 #include <openthread/platform/alarm-milli.h>
 #include <openthread/platform/diag.h>
 #include <openthread/platform/entropy.h>
+#include <openthread/platform/logging.h>
 #include <openthread/platform/radio.h>
 #include <openthread/platform/time.h>
-
 #include <ti/devices/DeviceFamily.h>
 #include <ti/drivers/RCL.h>
 #include <ti/drivers/rcl/RCL_Scheduler.h>
 #include <ti/drivers/rcl/commands/ieee.h>
 #include DeviceFamily_constructPath(inc/hw_types.h)
 #include DeviceFamily_constructPath(inc/hw_memmap.h)
+#include DeviceFamily_constructPath(inc/hw_fcfg.h)
 #include DeviceFamily_constructPath(inc/hw_lrfddbell.h)
 
 #include "radio.h"
@@ -80,10 +81,11 @@
 
 /* Receive Buffer options */
 #define MAX_NUM_RX_PKTS (4) // Max number of packets to be held per Receive buffer (2)
+#define MAX_NUM_RX_ENTRIES (MAX_NUM_RX_PKTS * 2)
 
 /* Transmit Buffer options */
 #define NUM_PAD 0
-#define HDR_LEN 1
+#define PHY_HDR_LEN 1
 #define MAX_PKT_LEN 125
 #define MAX_APPENDED_BYTES 9
 #define NUM_CRC_BYTES 2
@@ -94,7 +96,7 @@
 /* Issue Tx/Rx command with timing information that will be normalized to otPlatRadioGetNow() time */
 #define USE_REL_SCHED_TIMING (false)
 /* Helper Macro for calulating index to bitfield in source matching table */
-#define BIT_INDEX(INDEX) (1 << INDEX)
+#define BIT_INDEX(INDEX) (1U << (INDEX))
 #define RCL_TICKS_PER_US (4)
 
 /*!
@@ -119,6 +121,14 @@
 
 #define IEEE_NUM_SYMBOLS_PER_BACKOFF (20)
 #define IEEE_SYMBOL_TIME (16)
+
+// PPM of the 32KHz clock source, will vary based on the design's LF source
+#define XTAL_UNCERTAINTY 10U
+// Uncertainty of scheduling a CSL transmission, in ±10 us units.
+#define CSL_TX_UNCERTAINTY 80U
+
+static uint32_t sCslPeriod;
+static uint32_t sCslSampleTime;
 /* Structures start */
 struct rfPktAdditionalInfo
 {
@@ -170,27 +180,49 @@ static RCL_CmdIeeeRxTx      ieeeTxCmd;
 static RCL_CmdIeee_TxAction txAction;
 static RCL_StatsIeee        ieeeTxStats;
 
-/* True if OT Frame is pending transmission due to RX->TX Ack interruption*/
-static bool sTransmitPending;
-
 /* Non-Null if Active OT Frame present */
 static otRadioFrame  sTransmitFrame;
 static otRadioIeInfo sTransmitFrameIeInfo;
+
+static otRadioFrame  sAckFrame; /* Enhanced ACK frame */
+static uint8_t enhAckSeq; /* Sequence number of the enhanced ACK */
+static otRadioIeInfo sAckFrameIeInfo; /* IE info for the enhanced ACK */
+
 /* Transmit command RCL->OT error mapping */
 static otError sTransmitError;
 
 /* RCL Tx packet buffer */
 #define MAX_TX_PAYLOAD_LEN (MAX_PKT_LEN + MAX_APPENDED_BYTES)
-static uint32_t txPktBuffer[RCL_TxBuffer_len_u32(NUM_PAD, HDR_LEN, MAX_PKT_LEN + MAX_APPENDED_BYTES)];
+static uint32_t txPktBuffer[RCL_TxBuffer_len_u32(NUM_PAD, PHY_HDR_LEN, MAX_PKT_LEN + MAX_APPENDED_BYTES)];
+static uint32_t ackPktBuffer[RCL_TxBuffer_len_u32(NUM_PAD, PHY_HDR_LEN, MAX_PKT_LEN + MAX_APPENDED_BYTES)];
 
 /* Storage for Openthread Package generation */
-static uint8_t sTransmitPsdu[MAX_TX_PAYLOAD_LEN];
+static __attribute__((aligned(4))) uint8_t sTransmitPsdu[MAX_TX_PAYLOAD_LEN];
+static __attribute__((aligned(4))) uint8_t sAckPsdu[OT_RADIO_FRAME_MAX_SIZE];
 
 /* Source Matching setup */
 static uint32_t srcMatchTableBuffer[(offsetof(RCL_CmdIeee_SourceMatchingTableShort, shortEntry) / sizeof(uint32_t)) +
                                     PLATFORM_RADIO_SHORTADD_SRC_MATCH_NUM];
 static RCL_CmdIeee_SourceMatchingTableShort *srcMatchTableShort =
     (RCL_CmdIeee_SourceMatchingTableShort *)&srcMatchTableBuffer;
+
+/* Extended-address source matching. Consulted directly (via rclFindExtSrcMatchIdx()) by
+ * populateReceiveFrame() for the software-built Enhanced-Ack path, AND registered in
+ * rxAction->panConfig[0] below (mirroring the short-address table) so RCL hardware's own
+ * auto-ack feature (autoAckMode) can resolve the frame-pending bit for legacy Immediate-Ack
+ * frames from extended-address senders too. Without that registration, hardware has no
+ * ext-address table to consult and silently falls back to defaultPend for every
+ * extended-address sender, regardless of what this software table says.
+ *
+ * Stored in wire order (matching what RCL hardware's own comparison expects, and what
+ * otPlatRadioAddSrcMatchExtEntry()/otPlatRadioClearSrcMatchExtEntry() receive as-is from OT
+ * core) -- NOT the canonical order used everywhere else in OT core. populateReceiveFrame()'s
+ * software lookup converts its canonical-order key to wire order before comparing against this
+ * table; see the comments at each of those call sites. */
+static uint64_t srcMatchTableExtBuffer[((offsetof(RCL_CmdIeee_SourceMatchingTableExt, extEntry) + sizeof(uint64_t) - 1) / sizeof(uint64_t)) +
+                                       PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM];
+static RCL_CmdIeee_SourceMatchingTableExt *srcMatchTableExt =
+    (RCL_CmdIeee_SourceMatchingTableExt *)&srcMatchTableExtBuffer;
 
 /* This is the channel of the last successfully submitted Tx/Rx command */
 static uint8_t                         sChannel;
@@ -235,7 +267,9 @@ static otRadioCoexMetrics gCoexMetrics;
 #endif /* OPENTHREAD_CONFIG_PLATFORM_RADIO_COEX_ENABLE */
 
 
-bool rclRxActive = false;
+static bool rclRxActive = false;
+/* True once the MHR is received for an incoming 2015 version frame with the ack request bit set. */
+static bool isEnhancedAckPending = false;
 
 static ClockP_Handle rxBackoffClockHandle;
 /* Globals End */
@@ -269,11 +303,18 @@ static uint32_t normalizeUsTimestamp(uint64_t timestamp);
 static void    rclToggleReceiveCmd(otInstance *aInstance);
 static uint8_t rclFindShortSrcMatchIdx(uint16_t shortAddr);
 static uint8_t rclFindEmptyShortSrcMatchIdx(void);
+static uint8_t rclFindExtSrcMatchIdx(uint64_t extAddr);
+static uint8_t rclFindEmptyExtSrcMatchIdx(void);
+static RCL_IEEE_UpdateResult rclUpdateSrcMatchShortWithRetry(RCL_IEEE_SourceMatchingUpdate aDesc,
+                                                             RCL_CmdIeee_PanIdAddr aPanIdAddr);
+static RCL_IEEE_UpdateResult rclUpdateSrcMatchExtWithRetry(RCL_IEEE_SourceMatchingUpdate aDesc,
+                                                           const uint64_t *aAddr);
 void startTimerForRxBackoff(void);
 #ifdef USE_DMM
 static void rxBackoffTimerCallback(uintptr_t arg);
 #endif
 extern uint32_t microToTicks(uint32_t micro);
+static otError rclProcessTransmitSecurity(otRadioFrame *aFrame);
 /* Function Prototypes End */
 
 /* Stop Combined or Standalone Tx command on radio */
@@ -314,6 +355,202 @@ static void radioSignal(unsigned int evts)
     }
 }
 
+static bool IsSrcAddrPresent(uint16_t aFcf) { return (aFcf & FCF_SRC_ADDR_MASK) != FCF_DST_ADDR_NONE; }
+static bool IsDstAddrPresent(uint16_t aFcf) { return (aFcf & FCF_DST_ADDR_MASK) != FCF_DST_ADDR_NONE; }
+static bool IsVersion2015(uint16_t aFcf) { return (aFcf & FCF_FRAME_VERSION_MASK) == VERSION_2015; }
+
+bool IsDstPanIdPresent(uint16_t aFcf)
+{
+    bool present = true;
+
+    if (IsVersion2015(aFcf))
+    {
+        switch (aFcf & (FCF_DST_ADDR_MASK | FCF_SRC_ADDR_MASK | FCF_PANID_COMPRESSION))
+        {
+        case (FCF_DST_ADDR_NONE | FCF_DST_ADDR_NONE):                          // 1
+        case (FCF_DST_ADDR_SHORT | FCF_DST_ADDR_NONE | FCF_PANID_COMPRESSION): // 4 (short dst)
+        case (FCF_DST_ADDR_EXT | FCF_DST_ADDR_NONE | FCF_PANID_COMPRESSION):   // 4 (ext dst)
+        case (FCF_DST_ADDR_NONE | FCF_SRC_ADDR_SHORT):                         // 5 (short src)
+        case (FCF_DST_ADDR_NONE | FCF_SRC_ADDR_EXT):                           // 5 (ext src)
+        case (FCF_DST_ADDR_NONE | FCF_SRC_ADDR_SHORT | FCF_PANID_COMPRESSION): // 6 (short src)
+        case (FCF_DST_ADDR_NONE | FCF_SRC_ADDR_EXT | FCF_PANID_COMPRESSION):   // 6 (ext src)
+        case (FCF_DST_ADDR_EXT | FCF_SRC_ADDR_EXT | FCF_PANID_COMPRESSION):    // 8
+            present = false;
+            break;
+        default:
+            break;
+        }
+    }
+    else
+    {
+        present = IsDstAddrPresent(aFcf);
+    }
+
+    return present;
+}
+
+bool IsSrcPanIdPresent(uint16_t aFcf)
+{
+    bool present = IsSrcAddrPresent(aFcf) && ((aFcf & FCF_PANID_COMPRESSION) == 0);
+
+    if (IsVersion2015(aFcf) && ((aFcf & (FCF_DST_ADDR_MASK | FCF_SRC_ADDR_MASK)) == (FCF_DST_ADDR_EXT | FCF_SRC_ADDR_EXT)))
+    {
+        present = false;
+    }
+
+    return present;
+}
+
+bool IsSequenceSuppressed(uint16_t aFcf)
+{
+    return (aFcf & (FCF_SEQUENCE_SUPRESSION | FCF_FRAME_VERSION_MASK)) == (FCF_SEQUENCE_SUPRESSION | VERSION_2015);
+}
+
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
+static uint16_t getCslPhase(otRadioFrame *aFrame)
+{
+    uint32_t frameTime, cslPeriodInUs, delta;
+
+    if (aFrame->mInfo.mTxInfo.mTxDelayBaseTime == 0U && aFrame->mInfo.mTxInfo.mTxDelay == 0U)
+    {
+        // best guess - use platform time directly
+        frameTime = (uint32_t)otPlatTimeGet();
+    }
+    else
+    {
+        frameTime = aFrame->mInfo.mTxInfo.mTxDelayBaseTime + aFrame->mInfo.mTxInfo.mTxDelay;
+    }
+    cslPeriodInUs = sCslPeriod * OT_US_PER_TEN_SYMBOLS;
+    delta = ((sCslSampleTime % cslPeriodInUs) - (frameTime % cslPeriodInUs) + cslPeriodInUs) % cslPeriodInUs;
+
+    return (uint16_t)(delta / OT_US_PER_TEN_SYMBOLS);
+}
+#endif /* OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE */
+
+static otError rfCoreGenerateEnhAck(otRadioFrame *aRxFrame, otRadioFrame *aAckFrame)
+{
+    uint8_t ackIeData[OT_ACK_IE_MAX_SIZE];
+    uint8_t ackIeDataLength = 0;
+    otError ret = OT_ERROR_NONE;
+    memset(sAckPsdu, 0, sizeof(sAckPsdu));
+
+    Log_printf(LogModule_Thread, Log_INFO, "rfCoreGenerateEnhAck: Generating Enh-Ack for Seq %d", aRxFrame->mPsdu[2]);
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
+    if (sCslPeriod > 0)
+    {
+        ackIeDataLength += otMacFrameGenerateCslIeTemplate(ackIeData);
+    }
+#endif
+
+#if OPENTHREAD_CONFIG_MLE_LINK_METRICS_SUBJECT_ENABLE
+    {
+        uint8_t      linkMetricsData[OT_ENH_PROBING_IE_DATA_MAX_SIZE];
+        uint8_t      linkMetricsIeDataLen = 0;
+        otMacAddress srcAddr              = {0};
+
+        otEXPECT_ACTION(OT_ERROR_NONE == otMacFrameGetSrcAddr(aRxFrame, &srcAddr), ret = OT_ERROR_PARSE);
+        linkMetricsIeDataLen = otLinkMetricsEnhAckGenData(&srcAddr, aRxFrame->mInfo.mRxInfo.mLqi,
+                                                          aRxFrame->mInfo.mRxInfo.mRssi, linkMetricsData);
+        if (linkMetricsIeDataLen > 0)
+        {
+            ackIeDataLength += otMacFrameGenerateEnhAckProbingIe(ackIeData, linkMetricsData, linkMetricsIeDataLen);
+        }
+    }
+#endif
+    Log_printf(LogModule_Thread, Log_INFO, "rfCoreGenerateEnhAck: Generating");
+    otEXPECT_ACTION(OT_ERROR_NONE == otMacFrameGenerateEnhAck(aRxFrame, aRxFrame->mInfo.mRxInfo.mAckedWithFramePending,
+                                                               ackIeData, ackIeDataLength, aAckFrame),
+                    ret = OT_ERROR_PARSE);
+
+exit:
+    return ret;
+}
+
+void processEnhAck(RCL_CmdIeeeRxTx *cmd)
+{
+    RCL_MultiBuffer_ListInfo listInfo;
+    RCL_Buffer_DataEntry *rxEntry;
+    otError error = OT_ERROR_NONE;
+    uint16_t receivedFcf = 0;
+    otRadioFrame receiveFrame = {0};
+
+    RCL_MultiBuffer_ListInfo_init(&listInfo, &rxAction->rxBuffers);
+
+    for (int i = 0; i < MAX_NUM_RX_ENTRIES; i++)
+    {
+        /* Obtain pointer to first available packet */
+        RCL_MultiBuffer *curBuffer = listInfo.nextBuffer;
+        rxEntry = RCL_MultiBuffer_RxEntry_next(&listInfo);
+        Log_printf(LogModule_Thread, Log_INFO, "processEnhAck: Processing Rx Entry address %d idx %d", rxEntry, i);
+        if (rxEntry == NULL)
+        {
+            break;
+        }
+
+        receivedFcf = (uint16_t)(rxEntry->data[0] | ((uint16_t)rxEntry->data[1] << 8));
+
+        if (IEEE802154_FCF_ACK_REQUEST(receivedFcf) && IsVersion2015(receivedFcf))
+        {
+            Log_printf(LogModule_Thread, Log_INFO, "processEnhAck: ACK requested for 2015 frame");
+            error = populateReceiveFrame(&receiveFrame, rxEntry);
+
+            if (OT_ERROR_NONE != error)
+            {
+                break;
+            }
+
+            // We have queued up an ack transmission, update the frame with LQI
+            error = rfCoreGenerateEnhAck(&receiveFrame, &sAckFrame);
+
+            if (error == OT_ERROR_NONE)
+            {
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
+                // Update IE data in the 802.15.4 header with the newest CSL period / phase
+                if (sCslPeriod > 0)
+                {
+                    otMacFrameSetCslIe(&sAckFrame, (uint16_t)sCslPeriod, getCslPhase(&sAckFrame));
+                }
+#endif
+                error = rclProcessTransmitSecurity(&sAckFrame);
+            }
+
+            if (error != OT_ERROR_NONE)
+            {
+                Log_printf(LogModule_Thread, Log_ERROR, "processEnhAck: Error in Enh-Ack processing");
+                RCL_IEEE_cancelAck((RCL_CmdIeeeRxTx *)&ieeeRxTxCmd);
+                break;
+            }
+
+            /* Submit completed ack frame */
+            uint8_t ackLen = 0;
+            RCL_IEEE_AckEntryResult resultack = RCL_IEEE_AckNotProcessed;
+
+            /* Remove 2 octets for CRC, generated by hardware */
+            ackLen = sAckFrame.mLength - 2;
+
+            /* Setup Tx command payload */
+            RCL_Buffer_TxBuffer *pAckPktBuffer = (RCL_Buffer_TxBuffer *)ackPktBuffer;
+            uint8_t *pAckData = RCL_TxBuffer_init((RCL_Buffer_TxBuffer *)pAckPktBuffer, NUM_PAD, PHY_HDR_LEN, ackLen);
+            /* Insert length */
+            pAckData[0] = ackLen + NUM_CRC_BYTES; /* Total length of OTA packet including CRC */
+            /* Write partial payload */
+            memcpy(&pAckData[1], &sAckFrame.mPsdu[0], ackLen);
+            resultack = RCL_IEEE_enterAck((RCL_CmdIeeeRxTx *)&ieeeRxTxCmd, (uint32_t *)(&pAckPktBuffer->length), 0);
+
+            Log_printf(LogModule_Thread, Log_INFO, "processEnhAck: ACK entered, TXFREADABLE = %1d", HWREG_READ_LRF(LRFDPBE_BASE + LRFDPBE_O_TXFREADABLE));
+            Log_printf(LogModule_Thread, Log_INFO, "processEnhAck: ACK Seq %d for Rx Seq %d", sAckFrame.mPsdu[2], receiveFrame.mPsdu[2]);
+            Log_printf(LogModule_Thread, Log_INFO, "processEnhAck: ACK status %d", resultack);
+            Log_printf(LogModule_Thread, Log_INFO, "processEnhAck: Generated ACK Len %d", sAckFrame.mLength);
+
+	    /*suppress the false compiler warning for unsed variable of resultack */
+	    (void) resultack;
+            break;
+        }
+    }
+    /* On error or enhanced ack successful tx, clear pending flag */
+    isEnhancedAckPending = false;
+}
+
 /**
  * Callback for the TX OR Rx command chain.
  *
@@ -329,14 +566,14 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
     unsigned int evts = NO_RADIO_EVTS;
     uint8_t txDone = false;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "RF Callback: Callback entry point for command: %d", cmd->cmdId);
+    Log_printf(LogModule_Thread, Log_INFO, "RF Callback: Callback entry point for command: %d", cmd->cmdId);
 
     if (cmd->cmdId == RCL_CMDID_IEEE_RX_TX)
     {
         /* Tx handling */
         if ((((RCL_CmdIeeeRxTx *)cmd)->txAction != NULL) && ((RCL_CmdIeeeRxTx *)cmd)->txAction->txEntry != NULL)
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "RF Callback: Tx Action Status %d RCL Events: %d LRF Events: %d",
+            Log_printf(LogModule_Thread, Log_INFO, "RF Callback: Tx Action Status %d RCL Events: %d LRF Events: %d",
                 txAction.txStatus, rclEvents.value, lrfEvents.value);
 
             if (((RCL_CmdIeeeRxTx *)cmd)->common.status == RCL_CommandStatus_HardStopScheduling)
@@ -410,7 +647,7 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
             }
         }
 
-        Log_printf(LogModule_Thread, Log_VERBOSE, "RF Callback: Common Status %d RCL Events: %d LRF Events: %d",
+        Log_printf(LogModule_Thread, Log_INFO, "RF Callback: Common Status %d RCL Events: %d LRF Events: %d",
                    ((RCL_CmdIeeeRxTx *)cmd)->common.status, rclEvents.value, lrfEvents.value);
 
         /* Rx handling */
@@ -420,18 +657,30 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
 
             if (lrfEvents.txAck)
             {
-                Log_printf(LogModule_Thread, Log_VERBOSE, "Packet Rx, Ack Tx Success");
+                Log_printf(LogModule_Thread, Log_INFO, "Packet Rx, Ack Tx Success");
+            }
+
+            if (lrfEvents.rxCtrlAck)
+            {
+                isEnhancedAckPending = true;
+                Log_printf(LogModule_Thread, Log_INFO, "Packet Rx, Enhanced ACK pending");
             }
 
             if (lrfEvents.rxBufFull)
             {
-                Log_printf(LogModule_Thread, Log_VERBOSE, "RCL Callback: Rx Buffer Full");
+                Log_printf(LogModule_Thread, Log_INFO, "RCL Callback: Rx Buffer Full");
                 evts |= RF_EVENT_BUF_FULL;
             }
 
             if (rclEvents.rxEntryAvail)
             {
-                Log_printf(LogModule_Thread, Log_VERBOSE, "RCL Callback: Rx Done");
+                /* Scan through received entries and handle enhanced ack Tx if necessary */
+                if (isEnhancedAckPending)
+                {
+                    processEnhAck((RCL_CmdIeeeRxTx *)cmd);
+                }
+
+                Log_printf(LogModule_Thread, Log_INFO, "RCL Callback: Rx Done");
                 evts |= RF_EVENT_RX_DONE;
             }
 
@@ -441,7 +690,7 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
             {
                 rclRxActive = false;
 
-                Log_printf(LogModule_Thread, Log_ERROR, "RCL Callback: Rx Stop Requested/Rx failure occurred");
+                Log_printf(LogModule_Thread, Log_INFO, "RCL Callback: Rx Stop Requested/Rx failure occurred");
 
                 if (((RCL_CmdIeeeRxTx *)cmd)->rxAction->disableSync)
                 {
@@ -487,7 +736,7 @@ void rclRxTxCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvent
  */
 void rclTxTestCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEvents)
 {
-    Log_printf(LogModule_Thread, Log_VERBOSE, "RF Callback: Tx Test Status %d RCL Events: %d LRF Events: %d",
+    Log_printf(LogModule_Thread, Log_INFO, "RF Callback: Tx Test Status %d RCL Events: %d LRF Events: %d",
                 ((RCL_CmdIeeeTxTest *)cmd)->common.status, rclEvents.value, lrfEvents.value);
 
 }
@@ -497,7 +746,7 @@ void rclTxTestCallback(RCL_Command *cmd, LRF_Events lrfEvents, RCL_Events rclEve
  */
 static void clearRxQueue(void)
 {
-    Log_printf(LogModule_Thread, Log_VERBOSE, "clearRxQueue");
+    Log_printf(LogModule_Thread, Log_INFO, "clearRxQueue");
 
     /* Clear entire multi buf */
     RCL_MultiBuffer_clear(RCL_MultiBuffer_head(&rxAction->rxBuffers));
@@ -531,7 +780,7 @@ static void processRxQueue(otInstance *aInstance, unsigned int aEvents)
         {
             availableBytes = RCL_MultiBuffer_findAvailableRxSpace(currBuffer);
             (void)availableBytes;
-            Log_printf(LogModule_Thread, Log_VERBOSE, "processRxQueue, avail space: %d", availableBytes);
+            Log_printf(LogModule_Thread, Log_INFO, "processRxQueue, avail space: %d", availableBytes);
         }
 
         /* Make finished buffers available to RCL command */
@@ -573,30 +822,54 @@ static otError populateReceiveFrame(otRadioFrame *aFrame, RCL_Buffer_DataEntry *
             {
                 pend = srcMatchTableShort->framePending[idx / 16] & BIT_INDEX(idx & 0x0F);
             }
-            Log_printf(LogModule_Thread, Log_VERBOSE, "populateReceiveFrame: MAC Address Short: %d ID: %d Pend: %d",
+            Log_printf(LogModule_Thread, Log_INFO, "populateReceiveFrame: MAC Address Short: %d ID: %d Pend: %d",
                        aMacAddress.mAddress.mShortAddress, idx, pend);
         }
         else if (aMacAddress.mType == OT_MAC_ADDRESS_TYPE_EXTENDED)
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "populateReceiveFrame: MAC Address Extended found");
+            uint64_t extAddr;
 
-            for (int i = 0; i < OT_EXT_ADDRESS_SIZE; i++)
+            memcpy(&extAddr, &aMacAddress.mAddress.mExtAddress, sizeof(extAddr));
+
+            /* aMacAddress came from otMacFrameGetSrcAddr(), which gives canonical order (via
+             * Frame::GetSrcAddr()'s wire->canonical reversal). srcMatchTableExt is stored in
+             * wire order (see otPlatRadioAddSrcMatchExtEntry()), to match what RCL hardware's
+             * own auto-ack engine expects when it reads the table directly. Convert the lookup
+             * key to wire order here so this software lookup agrees with the stored table. */
+            extAddr = __builtin_bswap64(extAddr);
+
+            idx = rclFindExtSrcMatchIdx(extAddr);
+
+            if (PLATFORM_RADIO_SRC_MATCH_NONE != idx)
             {
-                Log_printf(LogModule_Thread, Log_VERBOSE, "Addresss[%d]: %d", i, aMacAddress.mAddress.mExtAddress.m8[i]);
+                pend = srcMatchTableExt->framePending[idx / 16] & BIT_INDEX(idx & 0x0F);
             }
-            /* Extended address source matching not yet supported, set to defaultpend */
-            pend = rxAction->panConfig[0].defaultPend;
+            else
+            {
+                /* Address not tracked (e.g. a genuinely unknown sender): fall back to the
+                 * safe default rather than falsely claiming pending data. */
+                pend = rxAction->panConfig[0].defaultPend;
+            }
+            Log_printf(LogModule_Thread, Log_INFO, "populateReceiveFrame: MAC Address Extended ID: %d Pend: %d", idx,
+                       pend);
         }
         else
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "populateReceiveFrame: No MAC Address");
+            Log_printf(LogModule_Thread, Log_INFO, "populateReceiveFrame: No MAC Address");
         }
     }
-    Log_printf(LogModule_Thread, Log_VERBOSE, "populateReceiveFrame: MAC source address Address Error: %d", srcError);
+    Log_printf(LogModule_Thread, Log_INFO, "populateReceiveFrame: MAC source address Address Error: %d", srcError);
 
     aFrame->mInfo.mRxInfo.mAckedWithFramePending = pend;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "populateReceiveFrame: Packet Length: %d Frame pending: %d", currEntry->pad0,
+    if (otMacFrameIsVersion2015(aFrame))
+    {
+        aFrame->mInfo.mRxInfo.mAckedWithSecEnhAck = true;
+        aFrame->mInfo.mRxInfo.mAckFrameCounter    = sAckFrameCounter;
+        aFrame->mInfo.mRxInfo.mAckKeyId           = sAckKeyId;
+    }
+
+    Log_printf(LogModule_Thread, Log_INFO, "populateReceiveFrame: Packet Length: %d Frame pending: %d", currEntry->pad0,
                pend);
 
     return OT_ERROR_NONE;
@@ -635,7 +908,7 @@ static void handleRxDataFinish(otInstance *aInstance, unsigned int aEvents, RCL_
     error = populateReceiveFrame(&receiveFrame, currEntry);
     if (OT_ERROR_NONE != error)
     {
-        Log_printf(LogModule_Thread, Log_VERBOSE, "populateReceiveFrame: Error %d", error);
+        Log_printf(LogModule_Thread, Log_INFO, "populateReceiveFrame: Error %d", error);
 
         /* Indicate a receive error to the upper layers */
         platformRadioProcessReceiveDone(aInstance, &receiveFrame, error);
@@ -645,7 +918,7 @@ static void handleRxDataFinish(otInstance *aInstance, unsigned int aEvents, RCL_
     /* Is this an ACK frame? */
     if (otMacFrameIsAck(&receiveFrame))
     {
-        Log_printf(LogModule_Thread, Log_VERBOSE,
+        Log_printf(LogModule_Thread, Log_INFO,
                    "populateReceiveFrame: ACK received State: %d Sequence Number Exp: %d Actual Seq Number: %d", sState,
                    otMacFrameGetSequence(&receiveFrame, &rx_sequence), otMacFrameGetSequence(&sTransmitFrame, &tx_sequence));
 
@@ -658,6 +931,7 @@ static void handleRxDataFinish(otInstance *aInstance, unsigned int aEvents, RCL_
             if (platformRadio_phyState_TransmitStandalone == sState)
             {
                 sState = platformRadio_phyState_Sleep;
+                otPlatLog(OT_LOG_LEVEL_CRIT, OT_LOG_REGION_PLATFORM, "SSED RX -> Sleep (ACK TX done, standalone)");
             }
             else
             {
@@ -726,13 +1000,15 @@ void rclInitCmdParams(void)
     rxAction->panConfig[0].localPanId      = 0x0;
     rxAction->panConfig[0].localShortAddr  = 0x00;
     rxAction->panConfig[0].autoAckMode     = RCL_CmdIeee_AutoAck_ImmAckAutoPendAll;
-    rxAction->panConfig[0].defaultPend     = 1;
-    rxAction->panConfig[0].maxFrameVersion = 1;
+    rxAction->panConfig[0].defaultPend     = 0;
+    rxAction->panConfig[0].maxFrameVersion = 2;
     rxAction->numPan                       = 1;
 
     /* Source Matching */
     rxAction->panConfig[0].sourceMatchingTableShort             = srcMatchTableShort;
     rxAction->panConfig[0].sourceMatchingTableShort->numEntries = PLATFORM_RADIO_SHORTADD_SRC_MATCH_NUM;
+    rxAction->panConfig[0].sourceMatchingTableExt               = srcMatchTableExt;
+    rxAction->panConfig[0].sourceMatchingTableExt->numEntries   = PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM;
 
     /* Buffer handling */
     RCL_MultiBuffer *multiBuffer;
@@ -751,7 +1027,7 @@ void rclInitCmdParams(void)
                                                        RCL_EventCmdStepDone.value | RCL_EventGracefulStop.value | RCL_EventHardStop.value;
 
     ieeeRxTxCmd.common.runtime.lrfCallbackMask.value =
-        LRF_EventRxBufFull.value | LRF_EventTxDone.value | LRF_EventTxAck.value;
+        LRF_EventRxBufFull.value | LRF_EventTxDone.value | LRF_EventTxAck.value | LRF_EventRxCtrlAck.value;
 
     sChannel                = OT_RADIO_2P4GHZ_OQPSK_CHANNEL_MIN;
     ieeeRxTxCmd.rfFrequency = RCL_CMD_IEEE_CHANNEL_FREQUENCY(sChannel);
@@ -780,7 +1056,10 @@ void platformRadioInit(void)
     sTransmitFrame.mPsdu                 = sTransmitPsdu;
     sTransmitFrame.mLength               = 0;
     sTransmitFrame.mInfo.mTxInfo.mIeInfo = &sTransmitFrameIeInfo;
-    sTransmitPending                     = false;
+
+    sAckFrame.mPsdu   = sAckPsdu;
+    sAckFrame.mLength = 0;
+    sAckFrame.mInfo.mTxInfo.mIeInfo = &sAckFrameIeInfo;
 
     sState = platformRadio_phyState_Disabled;
 
@@ -795,11 +1074,11 @@ void platformRadioInit(void)
     rxBackoffClockHandle = ClockP_create(rxBackoffTimerCallback, 0, &clockParams);
     if (rxBackoffClockHandle == NULL)
     {
-        Log_printf(LogModule_Thread, Log_ERROR, "Failed to create RX backoff timer");
+        Log_printf(LogModule_Thread, Log_INFO, "Failed to create RX backoff timer");
     }
 #endif
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "platformRadioInit complete");
+    Log_printf(LogModule_Thread, Log_INFO, "platformRadioInit complete");
 }
 
 /**
@@ -837,7 +1116,7 @@ exit:
         sState = platformRadio_phyState_Disabled;
     }
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioEnable: Error: %d", error);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioEnable: Error: %d", error);
     return error;
 }
 
@@ -879,7 +1158,7 @@ otError otPlatRadioDisable(otInstance *aInstance)
         error  = OT_ERROR_NONE;
     }
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioDisable: Error: %d", error);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioDisable: Error: %d", error);
 
     return error;
 }
@@ -1061,17 +1340,17 @@ OT_TOOL_WEAK otError otPlatRadioReceiveAt(otInstance *aInstance, uint8_t aChanne
     /* By default, most states require Rx to be submitted */
     uint8_t rxRequired = true;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioReceiveAt aChannel: %d aStart: %d aDuration: %d", aChannel,
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioReceiveAt aChannel: %d aStart: %d aDuration: %d", aChannel,
                aStart, aDuration);
 
     if ((sState == platformRadio_phyState_TransmitStandalone) || (sState == platformRadio_phyState_Transmit))
     {
         /* Attempt to stop Tx command OR combined Rx-Tx command */
         rclStopTransmitCmd();
-        Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioReceiveAt Stopping transmit");
+        Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioReceiveAt Stopping transmit");
     }
 
-    if (sState == platformRadio_phyState_Receive || sState == platformRadio_phyState_RxTxAck)
+    if (sState == platformRadio_phyState_Receive)
     {
 
         if ((RCL_CommandStatus_isAnyStop((ieeeRxTxCmd).common.status))  && rclRxActive)
@@ -1085,7 +1364,7 @@ OT_TOOL_WEAK otError otPlatRadioReceiveAt(otInstance *aInstance, uint8_t aChanne
             /* Case 1 - Receive command already running, but on correct channel */
             if (sChannel == aChannel)
             {
-                Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioReceiveAt Correct channel active");
+                Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioReceiveAt Correct channel active");
 
                 /* We are already running on the correct channel or the diag module
                 * has disallowed switching channels.
@@ -1095,7 +1374,7 @@ OT_TOOL_WEAK otError otPlatRadioReceiveAt(otInstance *aInstance, uint8_t aChanne
             }
             else
             {
-                Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioReceiveAt Incorrect channel active");
+                Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioReceiveAt Incorrect channel active");
 
                 /* Case 2 - Receive command already running, but on incorrect channel */
                 /*  Need to cancel/re-submit Rx */
@@ -1126,14 +1405,14 @@ OT_TOOL_WEAK otError otPlatRadioReceiveAt(otInstance *aInstance, uint8_t aChanne
     }
     else
     {
-        Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioReceiveAt Warning Rx NOT required");
+        Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioReceiveAt Warning Rx NOT required");
     }
 exit:
     Log_printf(LogModule_Thread, Log_DEBUG, "otPlatRadioReceiveAt schedule status: %d", rxStatus);
 
     if (OT_ERROR_NONE != error)
     {
-        Log_printf(LogModule_Thread, Log_ERROR, "otPlatRadioReceiveAt failure, triggering event");
+        Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioReceiveAt failure, triggering event");
 
         /* Trigger Rx failure */
         unsigned int evts = 0U;
@@ -1169,9 +1448,10 @@ otError otPlatRadioSleep(otInstance *aInstance)
 
         sState = platformRadio_phyState_Sleep;
         error  = OT_ERROR_NONE;
+        otPlatLog(OT_LOG_LEVEL_CRIT, OT_LOG_REGION_PLATFORM, "SSED RX -> Sleep (otPlatRadioSleep)");
     }
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioSleep  Error: %d", error);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioSleep  Error: %d", error);
 
     return error;
 }
@@ -1187,9 +1467,8 @@ otRadioFrame *otPlatRadioGetTransmitBuffer(otInstance *aInstance)
 
 void updateIeInfoTxFrame(otInstance *aInstance, otRadioFrame *aFrame)
 {
-    Log_printf(LogModule_Thread, Log_VERBOSE, "updateIeInfoTxFrame");
+    Log_printf(LogModule_Thread, Log_INFO, "updateIeInfoTxFrame");
 
-#ifdef NOTSUPPORTED
 #if OPENTHREAD_CONFIG_MAC_HEADER_IE_SUPPORT && OPENTHREAD_CONFIG_TIME_SYNC_ENABLE
     // Seek the time sync offset and update the rendezvous time
     if (aFrame->mInfo.mTxInfo.mIeInfo->mTimeIeOffset != 0)
@@ -1215,7 +1494,6 @@ void updateIeInfoTxFrame(otInstance *aInstance, otRadioFrame *aFrame)
         otMacFrameSetCslIe(aFrame, (uint16_t)sCslPeriod, getCslPhase(aFrame));
     }
 #endif // OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
-#endif
 }
 
 /**
@@ -1410,7 +1688,7 @@ static RCL_CommandStatus rclSendTransmitCmd(otInstance *aInstance, otRadioFrame 
     RCL_CommandStatus txStatus   = RCL_CommandStatus_Idle;
     RCL_CommandStatus rxStatus   = RCL_CommandStatus_Idle;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "rclSendTransmitCmd Incoming sTxState: %d Incoming TxAction Status: %d",
+    Log_printf(LogModule_Thread, Log_INFO, "rclSendTransmitCmd Incoming sTxState: %d Incoming TxAction Status: %d",
                sTxState, txAction.txStatus);
 
     /* Prepare Tx only command in case Rx is inactive and no ack expected */
@@ -1456,14 +1734,14 @@ static RCL_CommandStatus rclSendTransmitCmd(otInstance *aInstance, otRadioFrame 
 
         if (otMacFrameIsVersion2015(aFrame))
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "Enhanced Ack expected for Tx");
+            Log_printf(LogModule_Thread, Log_INFO, "Enhanced Ack expected for Tx");
 
             txAction.expectEnhAck = true;
             txAction.ackTimeout   = (288U + (32U * (1 + 1 + 4 + 127)));
         }
         else
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "Immediate Ack expected for Tx");
+            Log_printf(LogModule_Thread, Log_INFO, "Immediate Ack expected for Tx");
 
             txAction.expectImmAck = true;
             txAction.ackTimeout   = (288U + (32U * (1 + 1 + 4 + 5))) * 5;
@@ -1484,26 +1762,45 @@ static RCL_CommandStatus rclSendTransmitCmd(otInstance *aInstance, otRadioFrame 
             abstimeOffset = normalizeUsTimestamp(abstimeOffset);
         }
 
+        /* When Rx is already active, this Tx is attached to the running Rx command via
+         * OVRDE_RCL_IEEE_Tx_submit(&ieeeRxTxCmd, &txAction) below, NOT submitted standalone
+         * via ieeeTxCmd -- so ieeeTxCmd.common.timing.absStartTime (set below) is never even
+         * looked at for that path. RCL_IEEE_Tx_submit()'s handler instead times the Tx from
+         * txAction->ccaScheduling/absCcaStartTime (falling back to "now" whenever
+         * ccaScheduling != RCL_Schedule_AbsTime). Populate them here too so a CSL-scheduled
+         * Tx is actually timed to the requested window instead of firing immediately.
+         * allowDelay=1 avoids a hard Error_StartTooLate abort if this slips into the past
+         * by the time the command executes. */
+        txAction.ccaScheduling   = RCL_Schedule_AbsTime;
+        txAction.absCcaStartTime = abstimeOffset;
+        txAction.allowDelay      = 1;
+
         if (!rclRxActive)
         {
             /* Receive command is inactive */
             ieeeTxCmd.common.scheduling          = RCL_Schedule_AbsTime;
             ieeeTxCmd.common.timing.absStartTime = abstimeOffset;
         }
-        else
+        else if (aFrame->mChannel != sChannel)
         {
-            /*
-             * Receive is active, but an absolute time is requested.
-             * Stop receive and re-schedule with correct timing parameters.
-             */
+            /* Receive is active on another channel: stop it so it is restarted on the TX channel. */
             rclStopReceiveCmd();
         }
+        /* Same channel: the Tx attaches to the running Rx and is timed through absCcaStartTime. Stopping
+         * Rx here would end the command the Tx is attached to. */
     }
     else
     {
         /* Immediate time scheduling */
         ieeeTxCmd.common.scheduling          = RCL_Schedule_Now;
         ieeeTxCmd.common.timing.absStartTime = 0;
+
+        /* txAction persists across calls (only zero-initialized once at boot in
+         * rclInitCmdParams()), so explicitly reset its scheduling back to "now" here too --
+         * otherwise a stale RCL_Schedule_AbsTime + absCcaStartTime left over from a previous
+         * CSL-scheduled Tx would incorrectly carry into this immediate Tx. */
+        txAction.ccaScheduling   = RCL_Schedule_Now;
+        txAction.absCcaStartTime = 0;
     }
 
     Log_printf(LogModule_Thread, Log_DEBUG, "rclSendTransmitCmd Timing Start Time: %d Current RCL Time: %d Current Radio Time: %d",
@@ -1534,7 +1831,7 @@ static RCL_CommandStatus rclSendTransmitCmd(otInstance *aInstance, otRadioFrame 
     }
 
     /* Setup Tx command payload */
-    pTxPktBuffer = RCL_TxBuffer_init((RCL_Buffer_TxBuffer *)txPktBuffer, NUM_PAD, HDR_LEN, payloadLen);
+    pTxPktBuffer = RCL_TxBuffer_init((RCL_Buffer_TxBuffer *)txPktBuffer, NUM_PAD, PHY_HDR_LEN, payloadLen);
 
     /* Insert length */
     pTxPktBuffer[0] = payloadLen + NUM_CRC_BYTES; /* Total length of OTA packet including CRC */
@@ -1544,7 +1841,7 @@ static RCL_CommandStatus rclSendTransmitCmd(otInstance *aInstance, otRadioFrame 
 
     txAction.txEntry = (RCL_Buffer_DataEntry *)&(((RCL_Buffer_TxBuffer *)txPktBuffer)->length);
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "Rx Required: %d Rx Active: %d", rxRequired, rclRxActive);
+    Log_printf(LogModule_Thread, Log_INFO, "Rx Required: %d Rx Active: %d", rxRequired, rclRxActive);
 
 #if OPENTHREAD_CONFIG_PLATFORM_RADIO_COEX_ENABLE
     ieeeRxTxCmd.coexControl.priority = RCL_CoexPriority_High;
@@ -1727,7 +2024,7 @@ static otError rclProcessTransmitSecurity(otRadioFrame *aFrame)
     otMacFrameProcessTransmitAesCcm(aFrame, &extAddr);
 
 exit:
-    Log_printf(LogModule_Thread, Log_ERROR, "rclProcessTransmitSecurity error: %d", error);
+    Log_printf(LogModule_Thread, Log_INFO, "rclProcessTransmitSecurity error: %d", error);
 
     return error;
 }
@@ -1744,15 +2041,7 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
     uint8_t endRxWhenDone = true;
     Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioTransmit sState: %d", sState);
 
-    if (sState == platformRadio_phyState_RxTxAck && !sTransmitPending)
-    {
-        /* indicate there is a pending frame after the ACK */
-        otRadioFrame temp_frame = *aFrame; /* this is likely sTransmitFrame */
-        sTransmitPending        = true;
-        sTransmitFrame          = temp_frame;
-        error                   = OT_ERROR_NONE;
-    }
-    else if ((sState != platformRadio_phyState_Disabled) && (sState != platformRadio_phyState_EdScan))
+    if ((sState != platformRadio_phyState_Disabled) && (sState != platformRadio_phyState_EdScan))
     {
         /* If currently in receive state, do not stop receive command after transmission */
         if (platformRadio_phyState_Receive == sState)
@@ -1781,7 +2070,8 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
         /* All other run-time failures handled in ISR */
         if ((txStatus == RCL_CommandStatus_Error_AlreadySubmitted) ||
             (txStatus == RCL_CommandStatus_Error_CommandQueueFull) ||
-            (txStatus == RCL_CommandStatus_Idle))
+            (txStatus == RCL_CommandStatus_Idle) ||
+            (txStatus == RCL_CommandStatus_Error))
         {
             error = OT_ERROR_CHANNEL_ACCESS_FAILURE;
         }
@@ -1796,7 +2086,7 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
 exit:
     if (OT_ERROR_NONE != error)
     {
-        Log_printf(LogModule_Thread, Log_ERROR, "otPlatRadioTransmit failure, triggering event");
+        Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioTransmit failure, triggering event");
 
         /* Command failed, either rejected or submit without Rx error */
         /* Trigger frame as started */
@@ -1856,7 +2146,7 @@ otRadioCaps otPlatRadioGetCaps(otInstance *aInstance)
          */
         /* ENABLED */
         OT_RADIO_CAPS_SLEEP_TO_TX | OT_RADIO_CAPS_ACK_TIMEOUT | OT_RADIO_CAPS_TRANSMIT_TIMING |
-        OT_RADIO_CAPS_TRANSMIT_SEC | OT_RADIO_CAPS_ENERGY_SCAN | OT_RADIO_CAPS_NONE;
+        OT_RADIO_CAPS_TRANSMIT_SEC | OT_RADIO_CAPS_NONE;
 }
 
 /**
@@ -1871,7 +2161,7 @@ static uint8_t rclFindShortSrcMatchIdx(uint16_t shortAddr)
 {
     uint8_t i;
     /* Scan through entry list */
-    for (i = 0; i < RCL_CMD_IEEE_SOURCE_MATCH_TABLE_SHORT_MAX_LEN; i++)
+    for (i = 0; i < PLATFORM_RADIO_SHORTADD_SRC_MATCH_NUM; i++)
     {
         if (srcMatchTableShort->shortEntry[i].shortAddr == shortAddr)
         {
@@ -1880,12 +2170,12 @@ static uint8_t rclFindShortSrcMatchIdx(uint16_t shortAddr)
     }
 
     /* Entry not found */
-    if (i >= RCL_CMD_IEEE_SOURCE_MATCH_TABLE_SHORT_MAX_LEN)
+    if (i >= PLATFORM_RADIO_SHORTADD_SRC_MATCH_NUM)
     {
         i = PLATFORM_RADIO_SRC_MATCH_NONE;
     }
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "rclFindShortSrcMatchIdx Searching short addr: %d Id: %d", shortAddr, i);
+    Log_printf(LogModule_Thread, Log_INFO, "rclFindShortSrcMatchIdx Searching short addr: %d Id: %d", shortAddr, i);
 
     return i;
 }
@@ -1915,9 +2205,127 @@ static uint8_t rclFindEmptyShortSrcMatchIdx(void)
         i = PLATFORM_RADIO_SRC_MATCH_NONE;
     }
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "rclFindEmptyShortSrcMatchIdx Id: %d", i);
+    Log_printf(LogModule_Thread, Log_INFO, "rclFindEmptyShortSrcMatchIdx Id: %d", i);
 
     return i;
+}
+
+/**
+ * @brief Walks the extended address source match list to find an address
+ *
+ * @param [in] extAddr the extended address to search for
+ *
+ * @return the index where the address was found
+ * @retval PLATFORM_RADIO_SRC_MATCH_NONE the address was not found
+ */
+static uint8_t rclFindExtSrcMatchIdx(uint64_t extAddr)
+{
+    uint8_t i;
+
+    /* Scan through entry list. Bounded by our own allocated table size
+     * (PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM), not the RCL SDK's larger max,
+     * since srcMatchTableExtBuffer is only sized for our own entry count. */
+    for (i = 0; i < PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM; i++)
+    {
+        if (srcMatchTableExt->extEntry[i] == extAddr)
+        {
+            break;
+        }
+    }
+
+    /* Entry not found */
+    if (i >= PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM)
+    {
+        i = PLATFORM_RADIO_SRC_MATCH_NONE;
+    }
+
+    Log_printf(LogModule_Thread, Log_INFO, "rclFindExtSrcMatchIdx Id: %d", i);
+
+    return i;
+}
+
+/**
+ * @brief Walks the extended address source match list to find an empty slot
+ *
+ * @return the index of an unused address slot
+ * @retval PLATFORM_RADIO_SRC_MATCH_NONE no unused slots available
+ */
+static uint8_t rclFindEmptyExtSrcMatchIdx(void)
+{
+    uint8_t i;
+
+    /* Scan through entry list */
+    for (i = 0; i < PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM; i++)
+    {
+        if ((srcMatchTableExt->entryEnable[i / 16] & BIT_INDEX(i & 0x0F)) == 0)
+        {
+            break;
+        }
+    }
+
+    /* List full, no empty entries */
+    if (i >= PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM)
+    {
+        i = PLATFORM_RADIO_SRC_MATCH_NONE;
+    }
+
+    Log_printf(LogModule_Thread, Log_INFO, "rclFindEmptyExtSrcMatchIdx Id: %d", i);
+
+    return i;
+}
+
+/* RCL's handler only allows one source-matching update in flight at a time (ieee.c):
+ * a call that arrives while a previous update is still being applied is rejected outright
+ * with RCL_IEEE_UpdateCmdError, not queued. A successful child join routinely does an Add
+ * immediately followed by a Clear for the same child (queue the response, then switch to
+ * short-address matching once it's delivered), often well under a second apart -- easily
+ * faster than the prior update might have been applied. A handful of quick retries gives that
+ * ordinary, short-lived overlap a chance to clear before falling back to the disruptive
+ * stop/restart path. */
+#define RCL_SRC_MATCH_UPDATE_MAX_RETRIES 5
+
+/**
+ * @brief Calls RCL_IEEE_updateSourceMatchingTableShort(), retrying a few times if it reports
+ * another update is still in flight (see RCL_SRC_MATCH_UPDATE_MAX_RETRIES above).
+ */
+static RCL_IEEE_UpdateResult rclUpdateSrcMatchShortWithRetry(RCL_IEEE_SourceMatchingUpdate aDesc,
+                                                             RCL_CmdIeee_PanIdAddr aPanIdAddr)
+{
+    RCL_IEEE_UpdateResult result;
+    uint8_t                attempt;
+
+    for (attempt = 0; attempt < RCL_SRC_MATCH_UPDATE_MAX_RETRIES; attempt++)
+    {
+        result = RCL_IEEE_updateSourceMatchingTableShort(&ieeeRxTxCmd, aDesc, aPanIdAddr);
+        if ((result == RCL_IEEE_UpdateDone) || (result == RCL_IEEE_UpdatePending))
+        {
+            break;
+        }
+    }
+
+    return result;
+}
+
+/**
+ * @brief Calls RCL_IEEE_updateSourceMatchingTableExt(), retrying a few times if it reports
+ * another update is still in flight (see RCL_SRC_MATCH_UPDATE_MAX_RETRIES above).
+ */
+static RCL_IEEE_UpdateResult rclUpdateSrcMatchExtWithRetry(RCL_IEEE_SourceMatchingUpdate aDesc,
+                                                           const uint64_t *aAddr)
+{
+    RCL_IEEE_UpdateResult result;
+    uint8_t                attempt;
+
+    for (attempt = 0; attempt < RCL_SRC_MATCH_UPDATE_MAX_RETRIES; attempt++)
+    {
+        result = RCL_IEEE_updateSourceMatchingTableExt(&ieeeRxTxCmd, aDesc, aAddr);
+        if ((result == RCL_IEEE_UpdateDone) || (result == RCL_IEEE_UpdatePending))
+        {
+            break;
+        }
+    }
+
+    return result;
 }
 
 /**
@@ -1929,7 +2337,7 @@ static void rclToggleReceiveCmd(otInstance *aInstance)
     if (((sState == platformRadio_phyState_Receive) || (sState == platformRadio_phyState_TransmitStandalone)) &&
         (rclRxActive))
     {
-        Log_printf(LogModule_Thread, Log_VERBOSE, "rclToggleReceiveCmd sState: %d", sState);
+        Log_printf(LogModule_Thread, Log_INFO, "rclToggleReceiveCmd sState: %d", sState);
 
         /* Stop any running Tx And or Rx command*/
         rclStopTransmitCmd();
@@ -1945,7 +2353,7 @@ static void rclToggleReceiveCmd(otInstance *aInstance)
 void otPlatRadioEnableSrcMatch(otInstance *aInstance, bool aEnable)
 {
     (void)aInstance;
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioEnableSrcMatch Enable: %d", aEnable);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioEnableSrcMatch Enable: %d", aEnable);
 
     rclToggleReceiveCmd(aInstance);
 
@@ -1956,6 +2364,7 @@ void otPlatRadioEnableSrcMatch(otInstance *aInstance, bool aEnable)
     else
     {
         otPlatRadioClearSrcMatchShortEntries(aInstance);
+        otPlatRadioClearSrcMatchExtEntries(aInstance);
         rxAction->panConfig[0].autoAckMode = RCL_CmdIeee_AutoAck_ImmAckNoAutoPend;
     }
 
@@ -1980,23 +2389,37 @@ otError otPlatRadioAddSrcMatchShortEntry(otInstance *aInstance, const uint16_t a
         /* the entry does not exist already, add it */
         otEXPECT_ACTION((idx = rclFindEmptyShortSrcMatchIdx()) != PLATFORM_RADIO_SRC_MATCH_NONE,
                         error = OT_ERROR_NO_BUFS);
-
-        srcMatchTableShort->shortEntry[idx].panId     = rxAction->panConfig[0].localPanId;
-        srcMatchTableShort->shortEntry[idx].shortAddr = aShortAddress;
     }
 
     if (idx != PLATFORM_RADIO_SRC_MATCH_NONE)
     {
-        /* Index into source matching table [0-3] and set bit for entry based on source matching index */
-        srcMatchTableShort->entryEnable[idx / 16] |= BIT_INDEX(idx & 0x0F);
-        /* Frame pending true by default */
-        srcMatchTableShort->framePending[idx / 16] |= BIT_INDEX(idx & 0x0F);
+        /* See otPlatRadioAddSrcMatchExtEntry() for why this goes through
+         * RCL_IEEE_updateSourceMatchingTableShort() (with a bounded retry for the case where a
+         * child's Add is immediately followed by its own Clear, per RCL_SRC_MATCH_UPDATE_MAX_RETRIES
+         * above) instead of a direct write + stop/restart. */
+        RCL_CmdIeee_PanIdAddr panIdAddr = {
+            .panId     = rxAction->panConfig[0].localPanId,
+            .shortAddr = aShortAddress,
+        };
+        RCL_IEEE_SourceMatchingUpdate updateDesc = {
+            .panNo     = 0,
+            .index     = idx,
+            .operation = RCL_IEEE_NewAddrFramePending,
+        };
+        RCL_IEEE_UpdateResult updateResult = rclUpdateSrcMatchShortWithRetry(updateDesc, panIdAddr);
 
-        /* Attempt to modify running or backgrounded rx command, TBD Unsupported by RCL */
-        rclToggleReceiveCmd(aInstance);
+        if ((updateResult != RCL_IEEE_UpdateDone) && (updateResult != RCL_IEEE_UpdatePending))
+        {
+            /* Defensive fallback for an unexpected rejection, see otPlatRadioAddSrcMatchExtEntry(). */
+            srcMatchTableShort->shortEntry[idx].panId     = panIdAddr.panId;
+            srcMatchTableShort->shortEntry[idx].shortAddr = panIdAddr.shortAddr;
+            srcMatchTableShort->entryEnable[idx / 16] |= BIT_INDEX(idx & 0x0F);
+            srcMatchTableShort->framePending[idx / 16] |= BIT_INDEX(idx & 0x0F);
+            rclToggleReceiveCmd(aInstance);
+        }
     }
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioAddSrcMatchShortEntry Short Address:%d Entry ID: %d",
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioAddSrcMatchShortEntry Short Address:%d Entry ID: %d",
                aShortAddress, idx);
 
 exit:
@@ -2016,20 +2439,49 @@ otError otPlatRadioClearSrcMatchShortEntry(otInstance *aInstance, const uint16_t
     uint8_t idx;
     (void)aInstance;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioClearSrcMatchShortEntry");
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioClearSrcMatchShortEntry");
 
     /* Find id, if any, of entry */
     idx = rclFindShortSrcMatchIdx(aShortAddress);
 
     if (idx != PLATFORM_RADIO_SRC_MATCH_NONE)
     {
-        /* Clear enable/pend bits */
-        /* Entry must be kept enabled with ONLY pend bit cleared to prevent default pend for activating */
-        // srcMatchTableShort->entryEnable[idx / 16] &= ~BIT_INDEX(idx & 0x0F);
-        srcMatchTableShort->framePending[idx / 16] &= ~BIT_INDEX(idx & 0x0F);
+        /* Two separate RCL updates are needed to fully release the entry: RCL_IEEE_DisableEntry
+         * only clears entryEnable and leaves framePending untouched, and populateReceiveFrame()
+         * finds the slot by address alone and reads framePending without looking at entryEnable.
+         * Disabling alone would leave a stale framePending=1 behind, so every later frame from
+         * this child (e.g. its Child Update Request) would be ACKed with frame pending set.
+         *   1) FrameNotPending: clear framePending (done first, so a failure of step 2 degrades
+         *      to "slot not freed", never to "stale frame pending").
+         *   2) DisableEntry:    clear entryEnable so rclFindEmptyShortSrcMatchIdx() can reuse the
+         *      slot (otherwise the table is full after 20 distinct short addresses).
+         * See otPlatRadioAddSrcMatchExtEntry() for why this goes through
+         * RCL_IEEE_updateSourceMatchingTableShort() instead of a direct write + stop/restart. */
+        RCL_CmdIeee_PanIdAddr panIdAddr = srcMatchTableShort->shortEntry[idx];
+        RCL_IEEE_SourceMatchingUpdate updateDesc = {
+            .panNo     = 0,
+            .index     = idx,
+            .operation = RCL_IEEE_FrameNotPending,
+        };
+        RCL_IEEE_UpdateResult updateResult = rclUpdateSrcMatchShortWithRetry(updateDesc, panIdAddr);
 
-        /* Toggle Rx if active */
-        rclToggleReceiveCmd(aInstance);
+        if ((updateResult != RCL_IEEE_UpdateDone) && (updateResult != RCL_IEEE_UpdatePending))
+        {
+            /* Defensive fallback, see otPlatRadioAddSrcMatchExtEntry(). */
+            srcMatchTableShort->framePending[idx / 16] &= ~BIT_INDEX(idx & 0x0F);
+            rclToggleReceiveCmd(aInstance);
+        }
+
+        updateDesc.operation = RCL_IEEE_DisableEntry;
+        updateResult         = rclUpdateSrcMatchShortWithRetry(updateDesc, panIdAddr);
+
+        if ((updateResult != RCL_IEEE_UpdateDone) && (updateResult != RCL_IEEE_UpdatePending))
+        {
+            /* Defensive fallback, see otPlatRadioAddSrcMatchExtEntry(). */
+            srcMatchTableShort->entryEnable[idx / 16] &= ~BIT_INDEX(idx & 0x0F);
+            rclToggleReceiveCmd(aInstance);
+        }
+
         error = OT_ERROR_NONE;
     }
 
@@ -2046,7 +2498,7 @@ void otPlatRadioClearSrcMatchShortEntries(otInstance *aInstance)
     (void)aInstance;
 
     uint8_t idx;
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioClearSrcMatchShortEntries");
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioClearSrcMatchShortEntries");
 
     /* Initialize entries */
     for (idx = 0; idx < PLATFORM_RADIO_SHORTADD_SRC_MATCH_NUM_WORDS; idx++)
@@ -2061,26 +2513,162 @@ void otPlatRadioClearSrcMatchShortEntries(otInstance *aInstance)
     return;
 }
 
+/**
+ * @brief Add single extended address entry to source matching table, if space permits
+ * @param [in] aInstance Unused
+ * @param [in] aExtAddress The extended address to add
+ * @return OT_ERROR_NO_BUFS if no space available in source matching table, OT_ERROR_NONE otherwise
+ */
 otError otPlatRadioAddSrcMatchExtEntry(otInstance *aInstance, const otExtAddress *aExtAddress)
 {
+    otError  error = OT_ERROR_NONE;
+    uint8_t  idx;
+    uint64_t extAddr;
     (void)aInstance;
 
-    otError error = OT_ERROR_NONE;
+    memcpy(&extAddr, aExtAddress, sizeof(extAddr));
 
+    /* Deliberately stored AS-IS, in the wire order OT core's Radio::AddSrcMatchExtEntry()
+     * (radio.cpp) hands us. This is also the byte order RCL hardware's own auto-ack/auto-pend
+     * engine expects: when the receive command is submitted, extEntry[] is loaded directly into
+     * PBE bufram as a raw 32+32-bit split with no reversal (ieee.c), identical to how
+     * panConfig->localExtAddr -- our own device's address, known to work correctly for frame
+     * filtering -- is loaded. populateReceiveFrame()'s software lookup gets its key in
+     * canonical order (via Frame::GetSrcAddr()'s wire->canonical reversal) and is responsible
+     * for converting back to wire order itself before calling rclFindExtSrcMatchIdx() -- see the
+     * comment there. */
+
+    idx = rclFindExtSrcMatchIdx(extAddr);
+    if (idx == PLATFORM_RADIO_SRC_MATCH_NONE)
+    {
+        /* the entry does not exist already, add it */
+        otEXPECT_ACTION((idx = rclFindEmptyExtSrcMatchIdx()) != PLATFORM_RADIO_SRC_MATCH_NONE,
+                        error = OT_ERROR_NO_BUFS);
+    }
+
+    if (idx != PLATFORM_RADIO_SRC_MATCH_NONE)
+    {
+        /* RCL_IEEE_updateSourceMatchingTableExt() is "safe even if a running command is using
+         * the source matching table" (ieee.h) -- it writes entryEnable/framePending/extEntry[idx]
+         * (this is srcMatchTableExt itself, same memory) either immediately (command not
+         * active) or via RCL's own internal synchronization (command active), with no stop of
+         * the receive command required. This replaces the previous raw bit-twiddling + an
+         * unpended rclToggleReceiveCmd() stop, which could leave hardware consulting a stale
+         * (pre-update) table snapshot for an unbounded time if the stop hadn't completed before
+         * the next poll arrived -- the likely cause of intermittent/delayed frame-pending
+         * failures under concurrent child joins. */
+        RCL_IEEE_SourceMatchingUpdate updateDesc = {
+            .panNo     = 0,
+            .index     = idx,
+            .operation = RCL_IEEE_NewAddrFramePending,
+        };
+        RCL_IEEE_UpdateResult updateResult = rclUpdateSrcMatchExtWithRetry(updateDesc, &extAddr);
+
+        if ((updateResult != RCL_IEEE_UpdateDone) && (updateResult != RCL_IEEE_UpdatePending))
+        {
+            /* Defensive fallback for an unexpected rejection (e.g. rxAction not yet set up at
+             * this point in boot) -- fall back to the old direct-write + stop/restart path
+             * rather than silently failing to track this address at all. */
+            srcMatchTableExt->extEntry[idx] = extAddr;
+            srcMatchTableExt->entryEnable[idx / 16] |= BIT_INDEX(idx & 0x0F);
+            srcMatchTableExt->framePending[idx / 16] |= BIT_INDEX(idx & 0x0F);
+            rclToggleReceiveCmd(aInstance);
+        }
+    }
+
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioAddSrcMatchExtEntry Entry ID: %d", idx);
+
+exit:
     return error;
 }
 
+/**
+ * @brief Walks the extended address source match list and
+ *        clears the slot corresponding to the input extended address
+ * @param [in] aInstance Unused
+ * @param [in] aExtAddress The extended address to search for
+ * @return OT_ERROR_NO_BUFS if the address was not found, OT_ERROR_NONE otherwise
+ */
 otError otPlatRadioClearSrcMatchExtEntry(otInstance *aInstance, const otExtAddress *aExtAddress)
 {
+    otError  error = OT_ERROR_NO_BUFS;
+    uint8_t  idx;
+    uint64_t extAddr;
     (void)aInstance;
-    otError error = OT_ERROR_NONE;
+
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioClearSrcMatchExtEntry");
+
+    memcpy(&extAddr, aExtAddress, sizeof(extAddr));
+
+    /* See matching comment in otPlatRadioAddSrcMatchExtEntry(): stored/compared as-is, in wire
+     * order, to match both what Add() stored and what RCL hardware's own comparison expects. */
+
+    /* Find id, if any, of entry */
+    idx = rclFindExtSrcMatchIdx(extAddr);
+
+    if (idx != PLATFORM_RADIO_SRC_MATCH_NONE)
+    {
+        /* Two separate RCL updates are needed to fully release the entry: RCL_IEEE_DisableEntry
+         * only clears entryEnable and leaves framePending untouched, and populateReceiveFrame()
+         * finds the slot by address alone and reads framePending without looking at entryEnable.
+         * Disabling alone would leave a stale framePending=1 behind, so every later frame from
+         * this child (e.g. its Child Update Request) would be ACKed with frame pending set.
+         *   1) FrameNotPending: clear framePending (done first, so a failure of step 2 degrades
+         *      to "slot not freed", never to "stale frame pending").
+         *   2) DisableEntry:    clear entryEnable so rclFindEmptyExtSrcMatchIdx() can reuse the
+         *      slot (otherwise the table is full after 10 distinct extended addresses).
+         * See matching comment in otPlatRadioAddSrcMatchExtEntry() for why this goes through
+         * RCL_IEEE_updateSourceMatchingTableExt() instead of a direct write + stop/restart. */
+        RCL_IEEE_SourceMatchingUpdate updateDesc = {
+            .panNo     = 0,
+            .index     = idx,
+            .operation = RCL_IEEE_FrameNotPending,
+        };
+        RCL_IEEE_UpdateResult updateResult = rclUpdateSrcMatchExtWithRetry(updateDesc, &extAddr);
+
+        if ((updateResult != RCL_IEEE_UpdateDone) && (updateResult != RCL_IEEE_UpdatePending))
+        {
+            /* Defensive fallback, see matching comment in otPlatRadioAddSrcMatchExtEntry(). */
+            srcMatchTableExt->framePending[idx / 16] &= ~BIT_INDEX(idx & 0x0F);
+            rclToggleReceiveCmd(aInstance);
+        }
+
+        updateDesc.operation = RCL_IEEE_DisableEntry;
+        updateResult         = rclUpdateSrcMatchExtWithRetry(updateDesc, &extAddr);
+
+        if ((updateResult != RCL_IEEE_UpdateDone) && (updateResult != RCL_IEEE_UpdatePending))
+        {
+            /* Defensive fallback, see matching comment in otPlatRadioAddSrcMatchExtEntry(). */
+            srcMatchTableExt->entryEnable[idx / 16] &= ~BIT_INDEX(idx & 0x0F);
+            rclToggleReceiveCmd(aInstance);
+        }
+
+        error = OT_ERROR_NONE;
+    }
 
     return error;
 }
 
+/**
+ * @brief Clears all entries in the extended address source match list
+ * @param [in] aInstance Unused
+ */
 void otPlatRadioClearSrcMatchExtEntries(otInstance *aInstance)
 {
+    uint8_t idx;
     (void)aInstance;
+
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioClearSrcMatchExtEntries");
+
+    /* Initialize entries */
+    for (idx = 0; idx < PLATFORM_RADIO_EXTADD_SRC_MATCH_NUM_WORDS; idx++)
+    {
+        srcMatchTableExt->entryEnable[idx]  = 0;
+        srcMatchTableExt->framePending[idx] = 0;
+    }
+
+    /* Toggle Rx if active: see matching comment in otPlatRadioAddSrcMatchExtEntry(). */
+    rclToggleReceiveCmd(aInstance);
 
     return;
 }
@@ -2191,13 +2779,26 @@ uint64_t otPlatRadioGetNow(otInstance *aInstance)
 
 void otPlatRadioGetIeeeEui64(otInstance *aInstance, uint8_t *aIeeeEui64)
 {
+    unsigned int i;
+
     (void)aInstance;
+
+    /* Factory-programmed, device-unique IEEE MAC address (FCFG deviceInfo.macAddr). Unlike the
+     * CC13xx/CC26xx, the CC27xx CCFG has no customer MAC override field.
+     *
+     * The address is stored least-significant byte first (observed on hardware: the TI OUI 00:12:4B
+     * shows up at the end of the stored bytes), but OpenThread wants it with the OUI first, which is
+     * the order the "eui64" CLI command prints. Hence the reversal, same as the CC13xx/CC26xx port. */
+    for (i = 0; i < OT_EXT_ADDRESS_SIZE; i++)
+    {
+        aIeeeEui64[i] = fcfg->deviceInfo.macAddr[(OT_EXT_ADDRESS_SIZE - 1) - i];
+    }
 }
 
 void otPlatRadioSetPanId(otInstance *aInstance, uint16_t aPanid)
 {
     (void)aInstance;
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioSetPanId PANID: %x", aPanid);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioSetPanId PANID: %x", aPanid);
 
     if (((sState == platformRadio_phyState_Receive) || (sState == platformRadio_phyState_TransmitStandalone)) &&
         (rclRxActive))
@@ -2223,9 +2824,9 @@ void otPlatRadioSetExtendedAddress(otInstance *aInstance, const otExtAddress *aA
 {
     (void)aInstance;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioSetExtendedAddress");
-    Log_printf(LogModule_Thread, Log_VERBOSE, "%x %x %x %x", aAddress->m8[0], aAddress->m8[1], aAddress->m8[2], aAddress->m8[3]);
-    Log_printf(LogModule_Thread, Log_VERBOSE, "%x %x %x %x", aAddress->m8[4], aAddress->m8[5], aAddress->m8[6], aAddress->m8[7]);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioSetExtendedAddress");
+    Log_printf(LogModule_Thread, Log_INFO, "%x %x %x %x", aAddress->m8[0], aAddress->m8[1], aAddress->m8[2], aAddress->m8[3]);
+    Log_printf(LogModule_Thread, Log_INFO, "%x %x %x %x", aAddress->m8[4], aAddress->m8[5], aAddress->m8[6], aAddress->m8[7]);
 
     if (((sState == platformRadio_phyState_Receive) || (sState == platformRadio_phyState_TransmitStandalone)) &&
         (rclRxActive))
@@ -2251,7 +2852,7 @@ void otPlatRadioSetShortAddress(otInstance *aInstance, uint16_t aAddress)
 {
     (void)aInstance;
 
-    Log_printf(LogModule_Thread, Log_VERBOSE, "otPlatRadioSetShortAddress Address: %d", aAddress);
+    Log_printf(LogModule_Thread, Log_INFO, "otPlatRadioSetShortAddress Address: %d", aAddress);
 
     if (((sState == platformRadio_phyState_Receive) || (sState == platformRadio_phyState_TransmitStandalone)) &&
         (rclRxActive))
@@ -2276,9 +2877,11 @@ void otPlatRadioSetShortAddress(otInstance *aInstance, uint16_t aAddress)
 void otPlatRadioUpdateCslSampleTime(otInstance *aInstance, uint32_t aCslSampleTime)
 {
     OT_UNUSED_VARIABLE(aInstance);
+
+    sCslSampleTime = aCslSampleTime;
 }
 
-otError otPlatRadioEnableCsl(otInstance         *aInstance,
+otError otPlatRadioEnableCsl(otInstance *        aInstance,
                              uint32_t            aCslPeriod,
                              otShortAddress      aShortAddr,
                              const otExtAddress *aExtAddr)
@@ -2287,6 +2890,17 @@ otError otPlatRadioEnableCsl(otInstance         *aInstance,
     OT_UNUSED_VARIABLE(aShortAddr);
     OT_UNUSED_VARIABLE(aExtAddr);
 
+    sCslPeriod = aCslPeriod;
+
+    return OT_ERROR_NONE;
+}
+
+otError otPlatRadioResetCsl(otInstance *aInstance)
+{
+    OT_UNUSED_VARIABLE(aInstance);
+
+    sCslPeriod = 0;
+
     return OT_ERROR_NONE;
 }
 
@@ -2294,14 +2908,14 @@ uint8_t otPlatRadioGetCslAccuracy(otInstance *aInstance)
 {
     OT_UNUSED_VARIABLE(aInstance);
 
-    return 0;
+    return XTAL_UNCERTAINTY;
 }
 
 uint8_t otPlatRadioGetCslUncertainty(otInstance *aInstance)
 {
     OT_UNUSED_VARIABLE(aInstance);
 
-    return 0;
+    return CSL_TX_UNCERTAINTY;
 }
 
 otError otPlatRadioConfigureEnhAckProbing(otInstance          *aInstance,
@@ -2537,6 +3151,7 @@ static void handleTxState(otInstance *aInstance, unsigned int events)
         if (sState == platformRadio_phyState_TransmitStandalone)
         {
             sState = platformRadio_phyState_Sleep;
+            otPlatLog(OT_LOG_LEVEL_CRIT, OT_LOG_REGION_PLATFORM, "SSED RX -> Sleep (TX complete, no ACK requested)");
         }
         else
         {
@@ -2549,7 +3164,7 @@ static void handleTxState(otInstance *aInstance, unsigned int events)
     else
     {
         /* Acks are handled in the receive handler */
-        Log_printf(LogModule_Thread, Log_VERBOSE, "handleTxState Waiting for Ack");
+        Log_printf(LogModule_Thread, Log_INFO, "handleTxState Waiting for Ack");
     }
 }
 
@@ -2562,11 +3177,11 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
     {
     case platformRadio_phyState_Sleep:
     {
-        Log_printf(LogModule_Thread, Log_VERBOSE, "State; platformRadio_phyState_Sleep");
+        Log_printf(LogModule_Thread, Log_INFO, "State; platformRadio_phyState_Sleep");
 
         if (arg & (RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE))
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "Clearing Rx Queue RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
+            Log_printf(LogModule_Thread, Log_INFO, "Clearing Rx Queue RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
 
             /* Unfortunately, the frame must be discarded or we risk
              * asserting the MAC.
@@ -2581,24 +3196,24 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
     {
         if (platformRadio_phyState_TransmitStandalone == sState)
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "State; platformRadio_phyState_TransmitStandalone");
+            Log_printf(LogModule_Thread, Log_INFO, "State; platformRadio_phyState_TransmitStandalone");
         }
         else
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "State; platformRadio_phyState_Transmit");
+            Log_printf(LogModule_Thread, Log_INFO, "State; platformRadio_phyState_Transmit");
         }
 
         /* The TX command string has finished */
         if (arg & RF_EVENT_TX_DONE)
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "RF_EVENT_TX_DONE");
+            Log_printf(LogModule_Thread, Log_INFO, "RF_EVENT_TX_DONE");
 
             handleTxState(aInstance, arg);
         }
         /* Clear the receive buffer if the radio can't find space to put RX frames */
         else if (arg & RF_EVENT_BUF_FULL)
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "RF_EVENT_BUF_FULL");
+            Log_printf(LogModule_Thread, Log_INFO, "RF_EVENT_BUF_FULL");
 
             clearRxQueue();
             rclStopTransmitCmd();
@@ -2607,7 +3222,7 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
         /* Handle new received frame */
         if (arg & (RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE))
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
+            Log_printf(LogModule_Thread, Log_INFO, "RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
 
             processRxQueue(aInstance, arg);
         }
@@ -2622,7 +3237,8 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
         }
         break;
     }
-#ifdef NOTYETSUPPORTED
+
+    #ifdef NOTYETSUPPORTED
     case platformRadio_phyState_RxTxAck:
     {
         Log_printf(LogModule_Thread, Log_VERBOSE, "platformRadio_phyState_RxTxAck");
@@ -2694,7 +3310,7 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
         /* Handle new received frame */
         if (arg & (RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE))
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
+            Log_printf(LogModule_Thread, Log_INFO, "RF_EVENT_RX_DONE | RF_EVENT_RX_ACK_DONE");
 
             processRxQueue(aInstance, arg);
         }
@@ -2702,7 +3318,7 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
         /* Clear the receive buffer if the radio can't find space to put RX frames */
         if (arg & RF_EVENT_BUF_FULL)
         {
-            Log_printf(LogModule_Thread, Log_VERBOSE, "RF_EVENT_BUF_FULL");
+            Log_printf(LogModule_Thread, Log_INFO, "RF_EVENT_BUF_FULL");
 
             clearRxQueue();
         }
@@ -2718,7 +3334,7 @@ void platformRadioProcess(otInstance *aInstance, uintptr_t arg)
         break;
     }
     case platformRadio_phyState_Disabled:
-        Log_printf(LogModule_Thread, Log_VERBOSE, "State; platformRadio_phyState_Disabled");
+        Log_printf(LogModule_Thread, Log_INFO, "State; platformRadio_phyState_Disabled");
         break;
     default:
         Log_printf(LogModule_Thread, Log_ERROR, "State; Default Unknown");

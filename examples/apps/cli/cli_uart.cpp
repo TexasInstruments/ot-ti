@@ -41,6 +41,10 @@
 #include "common/debug.hpp"
 #include "utils/uart.h"
 
+#if OPENTHREAD_CONFIG_ENABLE_DEBUG_UART
+#include "uart.h"
+#endif
+
 #if OPENTHREAD_POSIX
 #include <signal.h>
 #include <sys/types.h>
@@ -94,7 +98,7 @@
 #define TIOP_POWER_PANID        0x5b35
 #define TIOP_POWER_CH           23
 #define TIOP_POWER_POLL_PERIOD  1000
-#define TIOP_POWER_CSL_PERIOD   500 * 6.25 //Multiply value by 6.25 to get csl value
+#define TIOP_POWER_CSL_PERIOD   500000U // 500 ms in microseconds (otLinkSetCslPeriod unit)
 #endif
 
 enum
@@ -238,7 +242,7 @@ static void Send(void)
 
     if (sSendLength > 0)
     {
-#if OPENTHREAD_CONFIG_ENABLE_DEBUG_UART
+#if OPENTHREAD_CONFIG_ENABLE_DEBUG_UART && TIOP_CONFIG_CLI_MIRROR_TO_DEBUG_UART_ENABLE
         /* duplicate the output to the debug uart */
         otSysDebugUart_write_bytes(reinterpret_cast<uint8_t *>(sTxBuffer + sTxHead), sSendLength);
 #endif
@@ -419,7 +423,7 @@ extern "C" void otAppCliInit(otInstance *aInstance)
 
     #if TIOP_POWER_SSED
     //set CSL period to enable SSED
-    otLinkCslSetPeriod(aInstance, TIOP_POWER_CSL_PERIOD);
+    otLinkSetCslPeriod(aInstance, TIOP_POWER_CSL_PERIOD);
     #endif /* TIOP_POWER_SSED */
     /*********************************************************************/
 
